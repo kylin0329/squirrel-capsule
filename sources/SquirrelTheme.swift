@@ -59,6 +59,13 @@ final class SquirrelTheme {
   private(set) var borderHeight: CGFloat = 0
   private(set) var linespace: CGFloat = 0
   private(set) var preeditLinespace: CGFloat = 0
+  // Capsule skin support (custom build)
+  private(set) var marginX: CGFloat?
+  private(set) var marginY: CGFloat?
+  private(set) var candidateSpacing: CGFloat?
+  private(set) var hilitePaddingX: CGFloat = 6
+  private(set) var hilitePaddingY: CGFloat = 3
+  var capsuleMode: Bool { marginX != nil || marginY != nil || candidateSpacing != nil }
   private(set) var baseOffset: CGFloat = 0
   private(set) var alpha: CGFloat = 1
 
@@ -162,7 +169,7 @@ final class SquirrelTheme {
   private(set) lazy var firstParagraphStyle: NSParagraphStyle = {
     let style = NSParagraphStyle.default.mutableCopy() as! NSMutableParagraphStyle
     style.paragraphSpacing = linespace / 2
-    style.paragraphSpacingBefore = preeditLinespace / 2 + hilitedCornerRadius / 2
+    style.paragraphSpacingBefore = capsuleMode ? preeditLinespace / 2 : (preeditLinespace / 2 + hilitedCornerRadius / 2)
     return style as NSParagraphStyle
   }()
   private(set) lazy var paragraphStyle: NSParagraphStyle = {
@@ -178,9 +185,9 @@ final class SquirrelTheme {
     return style as NSParagraphStyle
   }()
   private(set) lazy var edgeInset: NSSize = if self.vertical {
-    NSSize(width: borderHeight + cornerRadius, height: borderWidth + cornerRadius)
+    NSSize(width: marginY ?? (borderHeight + cornerRadius), height: marginX ?? (borderWidth + cornerRadius))
   } else {
-    NSSize(width: borderWidth + cornerRadius, height: borderHeight + cornerRadius)
+    NSSize(width: marginX ?? (borderWidth + cornerRadius), height: marginY ?? (borderHeight + cornerRadius))
   }
   private(set) lazy var borderLineWidth: CGFloat = min(borderHeight, borderWidth)
   private(set) var candidateFormat: String {
@@ -224,6 +231,11 @@ final class SquirrelTheme {
     surroundingExtraExpansion ?= config.getDouble("style/surrounding_extra_expansion")
     borderHeight ?= config.getDouble("style/border_height")
     borderWidth ?= config.getDouble("style/border_width")
+    marginX ?= config.getDouble("style/margin_x")
+    marginY ?= config.getDouble("style/margin_y")
+    candidateSpacing ?= config.getDouble("style/candidate_spacing")
+    if let v = config.getDouble("style/hilite_padding_x") { hilitePaddingX = v }
+    if let v = config.getDouble("style/hilite_padding") { hilitePaddingY = v }
     linespace ?= config.getDouble("style/line_spacing")
     preeditLinespace ?= config.getDouble("style/spacing")
     baseOffset ?= config.getDouble("style/base_offset")
@@ -286,6 +298,11 @@ final class SquirrelTheme {
         surroundingExtraExpansion ?= config.getDouble("\(prefix)/surrounding_extra_expansion")
         borderHeight ?= config.getDouble("\(prefix)/border_height")
         borderWidth ?= config.getDouble("\(prefix)/border_width")
+        marginX ?= config.getDouble("\(prefix)/margin_x")
+        marginY ?= config.getDouble("\(prefix)/margin_y")
+        candidateSpacing ?= config.getDouble("\(prefix)/candidate_spacing")
+        if let v = config.getDouble("\(prefix)/hilite_padding_x") { hilitePaddingX = v }
+        if let v = config.getDouble("\(prefix)/hilite_padding") { hilitePaddingY = v }
         linespace ?= config.getDouble("\(prefix)/line_spacing")
         preeditLinespace ?= config.getDouble("\(prefix)/spacing")
         baseOffset ?= config.getDouble("\(prefix)/base_offset")

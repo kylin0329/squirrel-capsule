@@ -33,6 +33,20 @@ final class SquirrelView: NSView {
   var canPageDown: Bool = false
   var highlightedPreeditRange: NSRange = .empty
   var separatorWidth: CGFloat = 0
+  /// Set by SquirrelPanel: true only when the capsule row is safe to draw (single line, collapsed).
+  var capsuleDraw = false
+  /// During the expand/collapse morph the window is shorter than the natural
+  /// layout; the panel background is drawn clipped to this visible rect so the
+  /// bottom corners stay rounded (and track the window edge) throughout the
+  /// animation instead of being squared off by the window clip until the end.
+  var visibleFrameOverride: NSRect?
+  /// Bounding rect of the most recently built capsule pill (capsule mode only).
+  private(set) var lastCapsulePillRect: NSRect?
+  /// Fired whenever the panel background radius changes, so the owner can keep
+  /// the macOS 26 NSGlassEffectView chrome rounding in sync with the drawn path
+  /// (the glass view rounds itself and ignores nothing — a mismatch makes the
+  /// glass chrome stick out beyond the drawn background at the corners).
+  var panelRadiusHandler: ((CGFloat?) -> Void)?
   var shape = CAShapeLayer()
   private var downPath: CGPath?
   private var upPath: CGPath?
@@ -156,15 +170,24 @@ final class SquirrelView: NSView {
     }
 
     containingRect = carveInset(rect: containingRect)
+    var highlightedPillRect: NSRect?
     for i in 0..<candidateRanges.count {
       let candidate = candidateRanges[i]
       if i == hilightedIndex {
         if candidate.length > 0 && theme.highlightedBackColor != nil {
-          highlightedPath = drawPath(highlightedRange: candidate, backgroundRect: backgroundRect, preeditRect: preeditRect, containingRect: containingRect, extraExpansion: 0)?.mutableCopy()
+          // Capsule mode (collapsed single/multi-row and expanded grid alike):
+          // clean CGPath stadium built from the text fragment. drawSmoothLines'
+          // smoothing (beta = 1.4 * corner_radius) far exceeds a cell's size and
+          // renders a distorted blob on small pills.
+          let p = (theme.capsuleMode && theme.linear) ? capsuleHighlightPath(range: candidate, backgroundRect: backgroundRect) : drawPath(highlightedRange: candidate, backgroundRect: backgroundRect, preeditRect: preeditRect, containingRect: containingRect, extraExpansion: 0)
+          if theme.capsuleMode && theme.linear {
+            highlightedPillRect = lastCapsulePillRect
+          }
+          highlightedPath = p?.mutableCopy()
         }
       } else {
         if candidate.length > 0 && theme.candidateBackColor != nil {
-          let candidatePath = drawPath(highlightedRange: candidate, backgroundRect: backgroundRect, preeditRect: preeditRect,
+          let candidatePath = (theme.capsuleMode && theme.linear) ? capsuleHighlightPath(range: candidate, backgroundRect: backgroundRect) : drawPath(highlightedRange: candidate, backgroundRect: backgroundRect, preeditRect: preeditRect,
                                        containingRect: containingRect, extraExpansion: theme.surroundingExtraExpansion)
           if candidatePaths == nil {
             candidatePaths = CGMutablePath()
@@ -210,7 +233,30 @@ final class SquirrelView: NSView {
     }
 
     NSBezierPath.defaultLineWidth = 0
-    backgroundPath = drawSmoothLines(rectVertex(of: backgroundRect), straightCorner: Set(), alpha: 0.3 * theme.cornerRadius, beta: 1.4 * theme.cornerRadius)
+    if theme.capsuleMode && capsuleDraw {
+      let bgRect = visibleBackgroundRect(backgroundRect)
+      let outerRadius = min(bgRect.height / 2, bgRect.width / 2)
+      backgroundPath = CGPath(roundedRect: bgRect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
+      panelRadiusHandler?(outerRadius)
+    } else if theme.capsuleMode, let pillRect = highlightedPillRect {
+      // Expanded grid: nest the pill's stadium corner concentrically inside the
+      // panel corner (Apple-style nested rounding) — panel radius = pill
+      // radius + the pill's edge gap. The gap is the pill's structural offset
+      // from the panel edge (margin - hilite padding), NOT 2x — measured in
+      // the wild: pill rect starts at (2, 2) for margin 8/padding 6 and
+      // margin 4/padding 2. The radius is FIXED: derived from the first-row /
+      // first-column offsets, never from the highlighted cell's position.
+      let inset = theme.edgeInset
+      let gapLeft = max(0, inset.width - theme.hilitePaddingX)
+      let gapTop = max(0, inset.height - theme.hilitePaddingY)
+      let bgRect = visibleBackgroundRect(backgroundRect)
+      let outerRadius = max(0, min(bgRect.height / 2, bgRect.width / 2, pillRect.height / 2 + min(gapLeft, gapTop)))
+      backgroundPath = CGPath(roundedRect: bgRect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
+      panelRadiusHandler?(outerRadius)
+    } else {
+      backgroundPath = drawSmoothLines(rectVertex(of: backgroundRect), straightCorner: Set(), alpha: 0.3 * theme.cornerRadius, beta: 1.4 * theme.cornerRadius)
+      panelRadiusHandler?(nil)
+    }
 
     self.layer?.sublayers = nil
     let backPath = backgroundPath?.mutableCopy()
@@ -621,9 +667,14 @@ private extension SquirrelView {
     return (highlightedPoints, highlightedPoints2, rightCorners, rightCorners2)
   }
 
-  func drawPath(highlightedRange: NSRange, backgroundRect: NSRect, preeditRect: NSRect, containingRect: NSRect, extraExpansion: Double) -> CGPath? {
+  func drawPath(highlightedRange: NSRange, backgroundRect: NSRect, preeditRect: NSRect, containingRect: NSRect, extraExpansion: Double, surrounding: Double? = nil) -> CGPath? {
     let theme = currentTheme
     let resultingPath: CGMutablePath?
+    // Default: expand the highlight by one separator width on each side so
+    // consecutive highlights in a plain horizontal row look continuous.
+    // The grid overrides this (separator there is a wide kern slot; expanding
+    // by it makes the pill crowd the neighbouring candidate).
+    let surroundingWidth = surrounding ?? separatorWidth
 
     var currentContainingRect = containingRect
     currentContainingRect.size.width += extraExpansion * 2
@@ -656,7 +707,7 @@ private extension SquirrelView {
     let effectiveRadius = max(0, theme.hilitedCornerRadius + 2 * extraExpansion / theme.hilitedCornerRadius * max(0, theme.cornerRadius - theme.hilitedCornerRadius))
 
     if theme.linear, let highlightedTextRange = convert(range: highlightedRange) {
-      let (leadingRect, bodyRect, trailingRect) = multilineRects(forRange: highlightedTextRange, extraSurounding: separatorWidth, bounds: outerBox)
+      let (leadingRect, bodyRect, trailingRect) = multilineRects(forRange: highlightedTextRange, extraSurounding: surroundingWidth, bounds: outerBox)
       var (highlightedPoints, highlightedPoints2, rightCorners, rightCorners2) = linearMultilineFor(body: bodyRect, leading: leadingRect, trailing: trailingRect)
 
       highlightedPoints = enlarge(vertex: highlightedPoints, by: extraExpansion)
@@ -703,6 +754,46 @@ private extension SquirrelView {
       resultingPath = nil
     }
     return resultingPath
+  }
+
+  /// Panel background rect clamped to the visible (window) area during the
+  /// morph, pinned at the layout's top-left. With no override it's the full
+  /// layout rect.
+  func visibleBackgroundRect(_ full: NSRect) -> NSRect {
+    guard let visible = visibleFrameOverride else { return full }
+    var rect = full
+    rect.size.width = min(full.width, visible.width)
+    rect.size.height = min(full.height, visible.height)
+    return rect
+  }
+
+  // Capsule mode: exact stadium highlight centered vertically inside backgroundRect.
+  func capsuleHighlightPath(range: NSRange, backgroundRect: NSRect) -> CGPath? {    guard let textRange = convert(range: range) else { return nil }
+    let rect = contentRect(range: textRange)
+    guard rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0 else { return nil }
+    let theme = currentTheme
+    let inset = theme.edgeInset
+    let vInset = max(0, (theme.marginY ?? inset.height) - theme.hilitePaddingY)
+    let x = rect.minX + inset.width - theme.hilitePaddingX
+    let w = rect.width + theme.hilitePaddingX * 2
+    // Single-line panel: the pill spans the full inner height (approved look).
+    // Multi-line panel (collapsed mode wrapping like v1): the pill must cover
+    // only the highlighted line's fragment, otherwise it paints over the
+    // candidates on the line(s) below.
+    let fullH = max(1, backgroundRect.height - vInset * 2)
+    let h: CGFloat
+    let y: CGFloat
+    if rect.height < fullH * 0.75 {
+      h = max(1, rect.height + vInset * 2)
+      y = rect.minY + inset.height - vInset
+    } else {
+      h = fullH
+      y = backgroundRect.minY + vInset
+    }
+    let r = NSRect(x: x, y: y, width: w, height: h)
+    lastCapsulePillRect = r
+    let radius = r.height / 2
+    return CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)
   }
 
   func carveInset(rect: NSRect) -> NSRect {

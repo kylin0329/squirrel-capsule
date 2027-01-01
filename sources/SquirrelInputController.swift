@@ -106,6 +106,26 @@ final class SquirrelInputController: IMKInputController {
          (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
         keyChars = event.characters
       }
+      // Capsule scroller: plain Down expands the collapsed single-row candidates,
+      // plain Up collapses the expanded panel back into the row.
+      // Arrow keys carry .function/.numericPad flags, so only exclude real modifiers.
+      if modifiers.intersection([.shift, .control, .option, .command]).isEmpty,
+         let panel = NSApp.squirrelAppDelegate.panel {
+        if keyCode == 125 {  // kVK_Down: expand / move highlight to next row start
+          handled = panel.capsuleDownKey()
+        } else if keyCode == 126, panel.capsuleExpanded {  // kVK_Up: previous row start
+          handled = panel.capsuleUpKey()
+        } else if keyCode == 123, panel.capsuleExpanded {  // kVK_Left: previous cell
+          handled = panel.capsuleLeftKey()
+        } else if keyCode == 124, panel.capsuleExpanded {  // kVK_Right: next cell
+          handled = panel.capsuleRightKey()
+        } else if keyCode == 53, panel.capsuleExpanded {  // kVK_Escape: collapse
+          handled = panel.capsuleEscapeKey()
+        }
+      }
+      if handled {
+        return handled
+      }
       if let char = keyChars?.first {
         let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: char,
                                                            shift: modifiers.contains(.shift),
@@ -126,6 +146,43 @@ final class SquirrelInputController: IMKInputController {
 
   func selectCandidate(_ index: Int) -> Bool {
     let success = rimeAPI.select_candidate_on_current_page(session, index)
+    if success {
+      rimeUpdate()
+    }
+    return success
+  }
+
+  /// Rime menu state read live from the session (Ifboard-style): never cached,
+  /// so highlight math can never lag behind the engine.
+  func rimeMenuInfo() -> (pageSize: Int, pageNo: Int, highlighted: Int, isLastPage: Bool)? {
+    var ctx = RimeContext_stdbool.rimeStructInit()
+    guard rimeAPI.get_context(session, &ctx) else { return nil }
+    let menu = ctx.menu
+    guard Int(menu.page_size) > 0 else { return nil }
+    return (Int(menu.page_size), Int(menu.page_no), Int(menu.highlighted_candidate_index), menu.is_last_page)
+  }
+
+  /// Candidates starting at a global (list-wide) index — used to build the
+  /// 5-row grid window, mirroring Ifboard's candidate_list_from_index usage.
+  func fullCandidateList(from start: Int, limit: Int) -> [(text: String, comment: String)] {
+    var result: [(text: String, comment: String)] = []
+    guard start >= 0 else { return result }
+    var iterator = RimeCandidateListIterator()
+    guard rimeAPI.candidate_list_from_index(session, &iterator, Int32(start)) else { return result }
+    defer { rimeAPI.candidate_list_end(&iterator) }
+    while result.count < limit {
+      guard rimeAPI.candidate_list_next(&iterator) else { break }
+      let text = iterator.candidate.text.map { String(cString: $0) } ?? ""
+      let comment = iterator.candidate.comment.map { String(cString: $0) } ?? ""
+      result.append((text, comment))
+    }
+    return result
+  }
+
+  /// Move Rime's highlight to a candidate at a global (list-wide) index
+  /// without committing it.
+  func highlightFullCandidate(_ index: Int) -> Bool {
+    let success = rimeAPI.highlight_candidate(session, index)
     if success {
       rimeUpdate()
     }
